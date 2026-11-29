@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"os"
 	"os/signal"
@@ -40,7 +39,7 @@ func init() {
 	}
 	b, err := hex.DecodeString(strings.ReplaceAll(s, "-", ""))
 	if err != nil || len(b) != 16 {
-		log.Fatalf("invalid UUID: %q", s)
+		os.Exit(1)
 	}
 	copy(expectedUUID[:], b)
 }
@@ -54,7 +53,7 @@ func main() {
 
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
-		log.Fatalf("listen %s: %v", sock, err)
+		os.Exit(1)
 	}
 	defer ln.Close()
 	_ = os.Chmod(sock, 0600)
@@ -68,14 +67,12 @@ func main() {
 		os.Exit(0)
 	}()
 
-	log.Printf("魔法服务监听成功")
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
-			log.Printf("accept: %v", err)
 			continue
 		}
 		go handle(c)
@@ -93,7 +90,6 @@ func handle(c net.Conn) {
 
 	req, err := readRequest(br)
 	if err != nil {
-		log.Printf("header: %v", err)
 		return
 	}
 	switch req.cmd {
@@ -101,8 +97,6 @@ func handle(c net.Conn) {
 		handleTCP(c, br, req.target)
 	case cmdUDP:
 		handleUDP(c, br)
-	default:
-		log.Printf("unsupported cmd: %d", req.cmd)
 	}
 }
 
@@ -191,7 +185,6 @@ func handleTCP(c net.Conn, br *bufio.Reader, target string) {
 	d := net.Dialer{Timeout: dialTimeout}
 	out, err := d.Dial("tcp", target)
 	if err != nil {
-		log.Printf("dial %s: %v", target, err)
 		return
 	}
 	defer out.Close()
