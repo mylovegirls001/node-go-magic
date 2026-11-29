@@ -68,7 +68,7 @@ func main() {
 		os.Exit(0)
 	}()
 
-	log.Printf("魔法服务监听于 %s", sock)
+	log.Printf("魔法服务监听成功")
 	for {
 		c, err := ln.Accept()
 		if err != nil {
