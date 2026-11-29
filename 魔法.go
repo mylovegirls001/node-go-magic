@@ -6,7 +6,6 @@ package main
 import (
 	"bufio"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +13,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -30,18 +28,10 @@ const (
 	dialTimeout      = 10 * time.Second
 )
 
-var expectedUUID [16]byte
-
-func init() {
-	s := os.Getenv("UUID")
-	if s == "" {
-		s = "0ff0350e-c001-495b-a6a1-13b962590375"
-	}
-	b, err := hex.DecodeString(strings.ReplaceAll(s, "-", ""))
-	if err != nil || len(b) != 16 {
-		os.Exit(1)
-	}
-	copy(expectedUUID[:], b)
+// 魔法校验值，写死在程序里，无需外部传入
+var 期望校验值 = [16]byte{
+	0x0f, 0xf0, 0x35, 0x0e, 0xc0, 0x01, 0x49, 0x5b,
+	0xa6, 0xa1, 0x13, 0xb9, 0x62, 0x59, 0x03, 0x75,
 }
 
 func main() {
@@ -100,7 +90,7 @@ func handle(c net.Conn) {
 	}
 }
 
-// VER(1) + UUID(16) + ADDON_LEN(1) + ADDONS + CMD(1) + PORT(2) + ATYP(1) + ADDR
+// VER(1) + 校验值(16) + ADDON_LEN(1) + ADDONS + CMD(1) + PORT(2) + ATYP(1) + ADDR
 func readRequest(r *bufio.Reader) (request, error) {
 	var req request
 
@@ -112,12 +102,12 @@ func readRequest(r *bufio.Reader) (request, error) {
 		return req, fmt.Errorf("unexpected version: %d", ver)
 	}
 
-	var uuid [16]byte
-	if _, err := io.ReadFull(r, uuid[:]); err != nil {
+	var 校验值 [16]byte
+	if _, err := io.ReadFull(r, 校验值[:]); err != nil {
 		return req, err
 	}
-	if uuid != expectedUUID {
-		return req, errors.New("uuid mismatch")
+	if 校验值 != 期望校验值 {
+		return req, errors.New("校验值不匹配")
 	}
 
 	addonLen, err := r.ReadByte()
