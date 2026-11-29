@@ -1,0 +1,409 @@
+'use strict';
+
+const http = require('http');
+const net = require('net');
+const fs = require('fs');
+const path = require('path');
+const https = require('https');
+const { spawn, execFileSync } = require('child_process');
+const { WebSocketServer, createWebSocketStream } = require('ws');
+
+// base64 文本还原（Node 16+ 用 atob + TextDecoder；低版本用 Buffer 兜底）
+function 阿里妈妈(文本) {
+  if (typeof atob !== 'function') {
+    return Buffer.from(文本, 'base64').toString('utf8');
+  }
+  const 阿里巴巴 = new TextDecoder();
+  const 二进制 = atob(文本);
+  const 字节 = new Uint8Array(二进制.length);
+  for (let 索引 = 0; 索引 < 二进制.length; 索引++) 字节[索引] = 二进制.charCodeAt(索引);
+  return 阿里巴巴.decode(字节);
+}
+
+const PORT = Number(process.env.PORT || 3000);
+// 隧道 token：由启动器 index.js 通过环境变量传入，为空则不启用隧道
+const CT = process.env.CT || '';
+const SOCK = process.env.SOCKET_PATH || 阿里妈妈('L3RtcC9tYWdpYy5zb2Nr');
+const WS_PATH = process.env.WS_PATH || 阿里妈妈('LzM2MA==');
+const RELEASE_BASE = process.env.MAGIC_RELEASE_BASE ||
+  阿里妈妈('aHR0cHM6Ly9naXRodWIuY29tL215bG92ZWdpcmxzMDAxL25vZGUtZ28tbWFnaWMvcmVsZWFzZXMvZG93bmxvYWQvbGF0ZXN0');
+
+// 下载后的统一文件名
+const TARGET = path.join(__dirname, 'magic');
+const CLOUDFLARED = path.join(__dirname, 'cloudflared');
+
+let child = null;
+let tunnelChild = null;
+let shuttingDown = false;
+
+// 两个下载临时文件名（二进制下载期间使用）
+const MAGIC_TMP = path.join(__dirname, `magic.download.${process.pid}`);
+const TUNNEL_TMP = path.join(__dirname, `cloudflared.download.${process.pid}`);
+
+function shutdown(code) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (child && child.pid) child.kill();
+  if (tunnelChild && tunnelChild.pid) tunnelChild.kill();
+  try { fs.unlinkSync(SOCK); } catch (_) {}
+  try { fs.unlinkSync(MAGIC_TMP); } catch (_) {}
+  try { fs.unlinkSync(TUNNEL_TMP); } catch (_) {}
+  process.exit(code);
+}
+process.on('SIGINT', () => shutdown(0));
+process.on('SIGTERM', () => shutdown(0));
+
+// ---------- 下载手段：逐个尝试，任一成功即停止 ----------
+
+function errText(err) {
+  if (err && err.stderr && err.stderr.length) return err.stderr.toString().trim();
+  return err && err.message ? err.message : String(err);
+}
+
+// 校验下载到的是 ELF 二进制，而不是 GitHub 的错误页 / HTML
+function validateElf(file) {
+  const st = fs.statSync(file);
+  if (!st.isFile() || st.size < 1024) throw new Error('文件不存在或过小');
+  const fd = fs.openSync(file, 'r');
+  const head = Buffer.alloc(4);
+  try { fs.readSync(fd, head, 0, 4, 0); } finally { fs.closeSync(fd); }
+  if (head[0] !== 0x7f || head.toString('ascii', 1, 4) !== 'ELF') {
+    throw new Error('下载内容不是 ELF 二进制（可能拿到了错误页）');
+  }
+}
+
+// Node 内置 fetch（Node 18+）
+async function fetchDownload(url, dest) {
+  if (typeof fetch !== 'function') throw new Error('当前 Node 版本无内置 fetch');
+  const opts = { redirect: 'follow' };
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    opts.signal = AbortSignal.timeout(60000);
+  }
+  const res = await fetch(url, opts);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
+}
+
+// Node https 模块，手动跟随重定向（GitHub 会 302 到 objects.githubusercontent.com）
+function httpsDownload(url, dest, hops = 0) {
+  return new Promise((resolve, reject) => {
+    if (hops > 5) return reject(new Error('重定向次数过多'));
+    let settled = false;
+    let out = null;
+    // 所有失败路径统一收敛，避免重定向后旧请求的 error 覆盖已成功的结果
+    const fail = err => {
+      if (settled) return;
+      settled = true;
+      if (out) { try { out.destroy(); } catch (_) {} }
+      reject(err);
+    };
+    const ok = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const req = https.get(url, { timeout: 30000, headers: { 'User-Agent': 'magic-updater' } }, res => {
+      const code = res.statusCode || 0;
+      if (code >= 300 && code < 400 && res.headers.location) {
+        res.resume();
+        const next = new URL(res.headers.location, url).toString();
+        return httpsDownload(next, dest, hops + 1).then(ok, fail);
+      }
+      if (code !== 200) {
+        res.resume();
+        return fail(new Error(`HTTP ${code}`));
+      }
+      out = fs.createWriteStream(dest);
+      res.on('error', fail);
+      // 连接中途断开时，旧版 Node 只发 aborted 不发 error，否则 await 会永远挂起
+      res.on('aborted', () => fail(new Error('下载连接中断')));
+      out.on('error', fail);
+      out.on('finish', () => {
+        if (!res.complete) return fail(new Error('下载内容不完整'));
+        out.close(ok);
+      });
+      res.pipe(out);
+    });
+    req.on('timeout', () => req.destroy(new Error('下载超时')));
+    req.on('error', fail);
+  });
+}
+
+const DOWNLOADERS = [
+  {
+    name: 'curl',
+    run: (url, dest) => {
+      execFileSync('curl', ['-fL', '--retry', '2', '--connect-timeout', '10',
+        '--max-time', '120', '-o', dest, url], { stdio: 'pipe', timeout: 130000 });
+    }
+  },
+  {
+    name: 'wget',
+    run: (url, dest) => {
+      execFileSync('wget', ['-q', '-T', '15', '-t', '2', '-O', dest, url],
+        { stdio: 'pipe', timeout: 130000 });
+    }
+  },
+  { name: 'node-fetch', run: fetchDownload },
+  { name: 'node-https', run: httpsDownload }
+];
+
+async function tryDownload(url, target, tmp) {
+  for (const tool of DOWNLOADERS) {
+    if (shuttingDown) throw new Error('已收到退出信号');
+    try { fs.unlinkSync(tmp); } catch (_) {}
+    console.log(`尝试用 ${tool.name} 下载 ...`);
+    try {
+      await tool.run(url, tmp);
+      validateElf(tmp);
+      // 先删除旧文件会让下载失败时失去可降级的备份，应仅在 rename 因 EEXIST 失败时再删
+      try {
+        fs.renameSync(tmp, target);
+      } catch (renameErr) {
+        if (renameErr.code !== 'EEXIST') throw renameErr;
+        try { fs.unlinkSync(target); } catch (_) {}
+        fs.renameSync(tmp, target);
+      }
+      fs.chmodSync(target, 0o755);
+      console.log(`下载成功：${target}（已赋予执行权限）`);
+      return;
+    } catch (err) {
+      console.warn(`${tool.name} 下载失败：${errText(err)}`);
+      try { fs.unlinkSync(tmp); } catch (_) {}
+    }
+  }
+  throw new Error('所有下载方式均失败');
+}
+
+function resolveLocalBinary() {
+  if (process.env.GO_BINARY) {
+    const p = path.isAbsolute(process.env.GO_BINARY)
+      ? process.env.GO_BINARY
+      : path.join(__dirname, process.env.GO_BINARY);
+    if (!fs.existsSync(p)) throw new Error(`GO_BINARY 指定的文件不存在：${p}`);
+    return p;
+  }
+  if (!fs.existsSync(TARGET)) throw new Error(`本地没有 ${TARGET}，且未指定 GO_BINARY`);
+  return TARGET;
+}
+
+async function ensureBinary() {
+  // GO_BINARY 优先：完全跳过下载，便于本地用已编译二进制调试
+  if (process.env.GO_BINARY) return resolveLocalBinary();
+
+  if (process.platform !== 'linux') {
+    throw new Error(`当前平台 ${process.platform} 没有可自动下载的二进制；请用 GO_BINARY 指定本地文件`);
+  }
+  const arch = { x64: 'amd64', arm64: 'arm64' }[process.arch];
+  if (!arch) throw new Error(`不支持的 CPU 架构：${process.arch}`);
+
+  // MAGIC_SKIP_DOWNLOAD=1 可跳过下载，直接用本地 magic（离线/调试用）
+  if (process.env.MAGIC_SKIP_DOWNLOAD === '1') return resolveLocalBinary();
+
+  const url = `${RELEASE_BASE}/magic-linux-${arch}`;
+  try {
+    await tryDownload(url, TARGET, MAGIC_TMP);
+  } catch (err) {
+    // 网络全挂时，若本地已有旧版二进制则降级使用，保证服务能起来
+    if (fs.existsSync(TARGET)) {
+      console.warn(`下载失败（${err.message}），改用本地已有的 ${TARGET}`);
+    } else {
+      throw err;
+    }
+  }
+  fs.chmodSync(TARGET, 0o755);
+  return TARGET;
+}
+
+// CT 不为空时下载对应平台的最新 cloudflared 二进制
+async function ensureCloudflared() {
+  if (process.platform !== 'linux') {
+    throw new Error(`当前平台 ${process.platform} 无法自动下载 cloudflared，请手动放置 ${CLOUDFLARED}`);
+  }
+  const arch = { x64: 'amd64', arm64: 'arm64' }[process.arch];
+  if (!arch) throw new Error(`不支持的 CPU 架构：${process.arch}`);
+
+  // 离线调试可用 CLOUDFLARED_SKIP_DOWNLOAD=1 复用本地已有文件
+  if (process.env.CLOUDFLARED_SKIP_DOWNLOAD === '1' && fs.existsSync(CLOUDFLARED)) {
+    fs.chmodSync(CLOUDFLARED, 0o755);
+    return CLOUDFLARED;
+  }
+
+  const url = `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}`;
+  try {
+    await tryDownload(url, CLOUDFLARED, TUNNEL_TMP);
+  } catch (err) {
+    if (fs.existsSync(CLOUDFLARED)) {
+      console.warn(`cloudflared 下载失败（${err.message}），改用本地已有文件`);
+    } else {
+      throw err;
+    }
+  }
+  fs.chmodSync(CLOUDFLARED, 0o755);
+  return CLOUDFLARED;
+}
+
+// 用传入的 token 启动隧道；token 只作为命令行参数，绝不写入日志
+function startTunnel(binPath, token) {
+  tunnelChild = spawn(binPath, ['tunnel', '--no-autoupdate', 'run', '--token', token], {
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  let announced = false;
+  let successTimer = null;
+  const announceSuccess = () => {
+    if (announced || shuttingDown) return;
+    announced = true;
+    if (successTimer) clearTimeout(successTimer);
+    console.log('CT 成功');
+  };
+  // cloudflared 连上 Cloudflare 时会打印 Registered tunnel connection；
+  // 日志格式若变化，用存活宽限期兜底（token 无效通常几秒内就退出）
+  successTimer = setTimeout(announceSuccess, 3000);
+
+  const relay = (stream, out) => stream.on('data', d => {
+    out.write(`[隧道] ${d}`);
+    if (/Registered tunnel connection|Connection registered/i.test(d.toString())) announceSuccess();
+  });
+  relay(tunnelChild.stdout, process.stdout);
+  relay(tunnelChild.stderr, process.stderr);
+
+  tunnelChild.on('error', err => {
+    if (successTimer) clearTimeout(successTimer);
+    if (!announced) console.error(`隧道启动失败：${err.message}`);
+    else console.error(`隧道异常：${err.message}`);
+    shutdown(1);
+  });
+  tunnelChild.on('exit', (code, sig) => {
+    if (successTimer) clearTimeout(successTimer);
+    if (!shuttingDown) {
+      console.error(announced
+        ? `隧道中断 (code=${code}, signal=${sig})`
+        : `隧道启动失败：进程退出 (code=${code}, signal=${sig})`);
+      shutdown(1);
+    }
+  });
+}
+
+// 等 UDS 就绪后再监听端口，避免客户端连上时后端还没起
+function waitForSocket(timeout = 5000) {
+  const start = Date.now();
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      if (fs.existsSync(SOCK)) return resolve();
+      if (Date.now() - start > timeout) return reject(new Error('等待魔法服务就绪超时'));
+      setTimeout(tick, 50);
+    };
+    tick();
+  });
+}
+
+function startServer() {
+  const httpServer = http.createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('Hello, World\n');
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('Not Found\n');
+  });
+
+  // 端口占用等错误必须以事件处理，否则未捕获 error 会直接崩溃且退出码非受控
+  httpServer.on('error', err => {
+    console.error(`HTTP 监听失败：${err.message}`);
+    shutdown(1);
+  });
+
+  httpServer.listen(PORT, () => {
+    console.log(`HTTP :${PORT}  WS ${WS_PATH}`);
+
+    // 全部就绪后清理下载的二进制：Linux 下删除运行中的可执行文件不影响进程
+    // GO_BINARY 指向的是用户自己指定的文件，不在此删除
+    if (!process.env.GO_BINARY) {
+      try {
+        fs.unlinkSync(TARGET);
+      } catch (err) {
+        console.warn(`清理二进制文件失败：${err.message}`);
+      }
+    }
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    const pathname = (req.url || '').split('?')[0];
+    if (pathname !== WS_PATH) {
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
+  });
+
+  wss.on('connection', ws => {
+    const duplex = createWebSocketStream(ws);
+    const upstream = net.connect(SOCK);
+
+    const noop = () => {};
+    duplex.on('error', noop);
+    upstream.on('error', noop);
+
+    duplex.on('close', () => upstream.destroy());
+    upstream.on('close', () => duplex.destroy());
+
+    // pipe 自带背压：任一侧缓冲区满即暂停读取，不会无限堆内存
+    duplex.pipe(upstream).pipe(duplex);
+  });
+}
+
+async function main() {
+  const binPath = await ensureBinary();
+  if (shuttingDown) return;
+
+  // 统一补执行位：GO_BINARY / 本地缓存路径也覆盖到
+  try { fs.chmodSync(binPath, 0o755); } catch (err) {
+    throw new Error(`无法设置二进制执行权限：${err.message}`);
+  }
+
+  // 清理上次残留的 socket 文件
+  try { fs.unlinkSync(SOCK); } catch (_) {}
+
+  // 魔法服务不需要隧道 token，从子进程环境里剔除，避免敏感信息扩散
+  const magicEnv = { ...process.env, SOCKET_PATH: SOCK };
+  delete magicEnv.CT;
+  child = spawn(binPath, [], {
+    env: magicEnv,
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  child.stdout.on('data', d => process.stdout.write(`[魔法] ${d}`));
+  child.stderr.on('data', d => process.stderr.write(`[魔法] ${d}`));
+
+  // spawn 失败（二进制损坏/架构不符）走 error 事件，必须监听，否则未捕获异常会崩溃进程
+  child.on('error', err => {
+    console.error(`魔法服务启动失败：${err.message}`);
+    shutdown(1);
+  });
+  child.on('exit', (code, sig) => {
+    if (!shuttingDown) {
+      console.error(`魔法服务意外退出 (code=${code}, signal=${sig})`);
+      shutdown(1);
+    }
+  });
+
+  await waitForSocket();
+  console.log('魔法蓄力完毕');
+  startServer();
+
+  // CT 为空则不启用隧道；不为空时下载 cloudflared 并用 token 启动
+  if (CT) {
+    const tunnelBin = await ensureCloudflared();
+    if (shuttingDown) return;
+    startTunnel(tunnelBin, CT);
+  }
+}
+
+main().catch(err => {
+  console.error(err.message);
+  shutdown(1);
+});
