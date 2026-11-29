@@ -46,6 +46,23 @@ jobs:
           file dist/magic-linux-amd64
           file dist/magic-linux-arm64
 
+      - name: Install UPX
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq upx-ucl
+
+      - name: Compress with UPX
+        run: |
+          echo "=== 压缩前 ==="
+          ls -lh dist/magic-linux-*
+          upx --best --lzma dist/magic-linux-amd64
+          upx --best --lzma dist/magic-linux-arm64
+          echo "=== 压缩后 ==="
+          ls -lh dist/magic-linux-*
+          echo "=== 完整性测试 ==="
+          upx -t dist/magic-linux-amd64
+          upx -t dist/magic-linux-arm64
+
       - name: Publish to Releases
         uses: softprops/action-gh-release@v2
         with:
