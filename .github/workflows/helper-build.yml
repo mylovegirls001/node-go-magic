@@ -1,0 +1,100 @@
+name: Build helper (amd64 / arm64)
+
+# 手动触发：需要更新 helper 时再运行，避免每次 push 都重复构建。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: helper-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # gcc 编 amd64，aarch64 交叉编译器编 arm64，upx-ucl 做压缩。
+      # 注意：Debian 12 源里没有 upx-ucl，但 GitHub ubuntu-latest 可用。
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu upx-ucl
+
+      # 源码默认在 helper/helper.c（与本地工程结构一致）；
+      # 找不到时退回仓库根目录的 helper.c。
+      - name: Build static helper
+        run: |
+          set -e
+          SRC="helper/helper.c"
+          [ -f "$SRC" ] || SRC="helper.c"
+          echo "源码路径：$SRC"
+          gcc -O2 -Wall -static -o helper-amd64 "$SRC"
+          aarch64-linux-gnu-gcc -O2 -Wall -static -o helper-arm64 "$SRC"
+          file helper-amd64 helper-arm64
+
+      # 防止两个架构的产物放反：app.js 的 validateHelperElf 会读 ELF e_machine
+      # （偏移 18，小端），amd64=62(EM_X86_64)、arm64=183(EM_AARCH64)，放反会校验失败。
+      - name: Verify ELF architecture
+        run: |
+          python3 - <<'PY'
+          import struct, sys
+          def machine(p):
+              with open(p, 'rb') as f:
+                  f.seek(18)
+                  return struct.unpack('<H', f.read(2))[0]
+          for path, want in [('helper-amd64', 62), ('helper-arm64', 183)]:
+              got = machine(path)
+              print(f'{path}: e_machine={got} (期望 {want})')
+              if got != want:
+                  sys.exit(f'架构不符：{path}')
+          print('架构校验通过')
+          PY
+
+      - name: Compress with UPX
+        run: |
+          echo "=== 压缩前 ==="
+          ls -lh helper-amd64 helper-arm64
+          upx --best --lzma helper-amd64 helper-arm64
+          echo "=== 压缩后 ==="
+          ls -lh helper-amd64 helper-arm64
+          echo "=== 完整性测试 ==="
+          upx -t helper-amd64
+          upx -t helper-arm64
+
+      # 产物路径必须与 app.js 的 HELPER_URL 完全一致，否则程序下载不到。
+      - name: Place into repo paths
+        run: |
+          mkdir -p app/AMD64 app/ARM64
+          cp helper-amd64 app/AMD64/helper
+          cp helper-arm64 app/ARM64/helper
+          chmod +x app/AMD64/helper app/ARM64/helper
+          file app/AMD64/helper app/ARM64/helper
+
+      # 额外留一份构建产物，方便对比/回滚，不参与程序运行。
+      - name: Upload artifacts (backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: helper-binaries
+          path: |
+            app/AMD64/helper
+            app/ARM64/helper
+          retention-days: 30
+
+      # 提交回 main，让 raw.githubusercontent.com 的下载链接指向新产物。
+      - name: Commit & push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add app/AMD64/helper app/ARM64/helper
+          if git diff --cached --quiet; then
+            echo "产物与仓库一致，无需提交"
+          else
+            git commit -m "chore: rebuild helper (amd64/arm64)"
+            git push
+          fi
